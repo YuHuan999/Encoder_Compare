@@ -27,7 +27,7 @@ Encoder 工厂函数：根据 net_cfg 中的 encoder 类型选择对应的 encod
 """
 import math
 
-from .encoder_MLP import Encoder_MLP
+from .encoder_MLP import Encoder_MLP, Encoder_MLP_2DGridFlat, Encoder_MLP_3DTensorFlat
 from .encoder_RNN import Encoder_RNN
 from .encoder_GIN import Encoder_GIN
 from .encoder_CNN import Encoder_CNN, build_encoder_cnn
@@ -77,7 +77,15 @@ def build_encoder(*, actions, max_gates: int, net_cfg: dict):
     ).lower()
     
     if enc_name == "mlp":
-        return Encoder_MLP.from_cfg(actions=actions, max_gates=max_gates, cfg=net_cfg)
+        # 根据 scheme 选择对应的 MLP encoder
+        scheme = str(net_cfg.get("scheme", "gate_seq")).lower()
+        if scheme == "2d_grid":
+            return Encoder_MLP_2DGridFlat.from_cfg(actions=actions, max_gates=max_gates, cfg=net_cfg)
+        elif scheme == "3d_tensor":
+            return Encoder_MLP_3DTensorFlat.from_cfg(actions=actions, max_gates=max_gates, cfg=net_cfg)
+        else:
+            # 默认 gate_seq scheme
+            return Encoder_MLP.from_cfg(actions=actions, max_gates=max_gates, cfg=net_cfg)
     
     if enc_name == "rnn":
         return Encoder_RNN.from_cfg(actions=actions, max_gates=max_gates, cfg=net_cfg)

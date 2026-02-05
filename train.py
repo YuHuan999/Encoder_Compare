@@ -49,8 +49,8 @@ DEFAULT_BINS_ORDER = ["easy", "medium", "hard", "very_hard", "extreme"]
 # 定义 scheme（state representation）与 encoder 的兼容关系
 SCHEME_ENCODER_COMPAT = {
     "gate_seq": ["mlp", "rnn"],          # 序列 token ids -> MLP 或 RNN
-    "2d_grid": ["cnn"],                   # 2D grid -> CNN
-    "3d_tensor": ["cnn"],                 # 3D tensor -> CNN
+    "2d_grid": ["cnn", "mlp"],           # 2D grid -> CNN 或 MLP (flatten)
+    "3d_tensor": ["cnn", "mlp"],         # 3D tensor -> CNN 或 MLP (flatten)
     "graph": ["gin"],                     # 图结构 -> GIN
 }
 
@@ -310,17 +310,31 @@ def _write_train_trace_from_buffer(buf, trace_data, out_path):
 class RunLogger:
     """轻量级训练日志器：config/metrics/summary + TensorBoard."""
 
-    def __init__(self, root_log_dir: str, scheme: str, stage_name: str, net_cfg_name: str, task_id: str, seed: int):
+    def __init__(self, root_log_dir: str, scheme: str, stage_name: str, net_cfg_name: str, task_id: str, seed: int, task_bin: str = None):
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.run_dir = os.path.join(
-            root_log_dir,
-            str(stage_name),
-            str(scheme),
-            str(net_cfg_name),
-            str(task_id),
-            f"seed_{seed}",
-            f"run_{ts}",
-        )
+        # 构建路径：包含 task_bin 层级（如果提供）
+        # 结构: {log_dir}/{stage}/{scheme}/{net_cfg}/{task_bin}/{task_id}/seed_{seed}/run_{ts}/
+        if task_bin is not None:
+            self.run_dir = os.path.join(
+                root_log_dir,
+                str(stage_name),
+                str(scheme),
+                str(net_cfg_name),
+                f"bin_{task_bin}",
+                str(task_id),
+                f"seed_{seed}",
+                f"run_{ts}",
+            )
+        else:
+            self.run_dir = os.path.join(
+                root_log_dir,
+                str(stage_name),
+                str(scheme),
+                str(net_cfg_name),
+                str(task_id),
+                f"seed_{seed}",
+                f"run_{ts}",
+            )
         os.makedirs(self.run_dir, exist_ok=True)
         self.tb_dir = os.path.join(self.run_dir, "tb")
         self.metrics_path = os.path.join(self.run_dir, "metrics.jsonl")
@@ -411,7 +425,8 @@ class SharedMLP(nn.Module):
     """
     def __init__(self, in_dim, out_dim=256, act="silu", use_ln=True, dropout=0.0):
         super().__init__()
-        self.proj = nn.Identity() if in_dim == out_dim else nn.Linear(in_dim, out_dim)
+        # 始终使用 Linear，即使 in_dim == out_dim，保证所有模型公平对比
+        self.proj = nn.Linear(in_dim, out_dim)
         
         # 激活函数（支持 none）
         act_lower = (act or "none").lower()
@@ -679,8 +694,11 @@ def run_one_task(task, *, stage_name: str, scheme, net_cfg, algo_cfg, train_cfg,
     # 验证 scheme 和 encoder 的兼容性
     validate_scheme_encoder(scheme, encoder_type)
     
+    # 将 scheme 添加到 net_cfg，供 build_encoder 选择正确的 encoder 变体
+    net_cfg_with_scheme = {**net_cfg, "scheme": scheme}
+    
     # 构建 encoder
-    encoder = build_encoder(actions=actions, max_gates=max_gates, net_cfg=net_cfg).to(device)
+    encoder = build_encoder(actions=actions, max_gates=max_gates, net_cfg=net_cfg_with_scheme).to(device)
     
     # 对于使用 LazyModule 的 encoder（GIN, CNN），用 dummy 数据初始化
     encoder_params = init_lazy_encoder(encoder, dummy, encoder_type, device)
@@ -786,6 +804,7 @@ def run_one_task(task, *, stage_name: str, scheme, net_cfg, algo_cfg, train_cfg,
     # -----------------------
     log_root = train_cfg.get("log_dir", "logs")
     task_id = task.get("task_id", None) or task.get("id", "task")
+    task_bin = task.get("difficulty_bin", None)  # bin 1-10 等
     logger = RunLogger(
         root_log_dir=log_root,
         scheme=scheme,
@@ -793,6 +812,7 @@ def run_one_task(task, *, stage_name: str, scheme, net_cfg, algo_cfg, train_cfg,
         net_cfg_name=net_cfg.get("name", "net_cfg"),
         task_id=task_id,
         seed=seed,
+        task_bin=task_bin,
     )
     # trace / ckpt 目录
     traces_train_dir = os.path.join(logger.run_dir, "traces", "train")
@@ -2281,7 +2301,7 @@ if __name__ == "__main__":
     # print(" test experiments finished...")
 
     # ============================================================================
-    # 正式实验：gate_seq + MLP（8 个参数量等级）
+    # 正式实验：
     # ============================================================================
     
     # PPO 算法配置
@@ -2318,30 +2338,28 @@ if __name__ == "__main__":
     # SharedMLP 配置
     mlp_shared_cfg = {"shared_out_dim": 256, "shared_act": "silu"}
     
-    # MLP 实验配置（4 个代表性参数量等级）
-    all_mlp_cfgs = [
-        # 0: ~186K params (hid=64, depth=2) - 小型
-        {"name": "MLP_h64_d2", "encoder": "mlp",
-         "hid": 64, "depth": 2, "out_dim": 256,
-         "act": "silu", "use_ln": True, "dropout": 0.0,
-         **mlp_shared_cfg},
-        # 1: ~380K params (hid=128, depth=2) - 中小型
-        {"name": "MLP_h128_d2", "encoder": "mlp",
-         "hid": 128, "depth": 2, "out_dim": 256,
-         "act": "silu", "use_ln": True, "dropout": 0.0,
-         **mlp_shared_cfg},
-        # 2: ~858K params (hid=256, depth=3) - 中型
-        {"name": "MLP_h256_d3", "encoder": "mlp",
-         "hid": 256, "depth": 3, "out_dim": 256,
-         "act": "silu", "use_ln": True, "dropout": 0.0,
-         **mlp_shared_cfg},
-        # 3: ~1978K params (hid=512, depth=3) - 大型
-        {"name": "MLP_h512_d3", "encoder": "mlp",
-         "hid": 512, "depth": 3, "out_dim": 256,
-         "act": "silu", "use_ln": True, "dropout": 0.0,
-         **mlp_shared_cfg},
-    ]
 
+
+
+    
+    # 主运行逻辑移到文件末尾（在所有配置定义之后）
+    pass
+
+    # ============================================================================
+    # 其他 Schemes 实验配置（参数量对齐 MLP 的 4 个等级）
+    # 目标参数量: ~186K, ~380K, ~858K, ~1978K (±10%)
+    # ============================================================================
+    
+    # 共享配置（与 MLP 相同）
+    shared_cfg = {"shared_out_dim": 256, "shared_act": "silu"}
+    
+    # --------------------------------------------------------------------------
+    # 1. RNN 配置 (gate_seq scheme)
+    # 注意：
+    #   - post_ln/post_act/post_dropout 由 SharedMLP 负责，encoder 不处理
+    #   - out_dim = hidden_size，禁用 encoder 内部 projection，由 SharedMLP 投影
+    #   - 参数量 = Embedding + LSTM (不含 projection)
+    # --------------------------------------------------------------------------
     all_rnn_cfgs = [
         # 0: ~186K params - 小型
         # Embedding: 33*64=2.1K, LSTM: 4*184*(64+184)+8*184=184K
@@ -2376,26 +2394,6 @@ if __name__ == "__main__":
          "post_ln": False, "post_act": "none", "post_dropout": 0.0,
          **shared_cfg},
     ]
-    
-    # 主运行逻辑移到文件末尾（在所有配置定义之后）
-    pass
-
-    # ============================================================================
-    # 其他 Schemes 实验配置（参数量对齐 MLP 的 4 个等级）
-    # 目标参数量: ~186K, ~380K, ~858K, ~1978K (±10%)
-    # ============================================================================
-    
-    # 共享配置（与 MLP 相同）
-    shared_cfg = {"shared_out_dim": 256, "shared_act": "silu"}
-    
-    # --------------------------------------------------------------------------
-    # 1. RNN 配置 (gate_seq scheme)
-    # 注意：
-    #   - post_ln/post_act/post_dropout 由 SharedMLP 负责，encoder 不处理
-    #   - out_dim = hidden_size，禁用 encoder 内部 projection，由 SharedMLP 投影
-    #   - 参数量 = Embedding + LSTM (不含 projection)
-    # --------------------------------------------------------------------------
-
     
     # --------------------------------------------------------------------------
     # 2. CNN 2d_grid 配置 (1D CNN for 2d_grid scheme)
@@ -2507,6 +2505,66 @@ if __name__ == "__main__":
          **shared_cfg},
     ]
     
+    all_mlp_cfgs = [
+        # 0: ~186K params (hid=64, depth=2) - 小型
+        {"name": "MLP_h64_d2", "encoder": "mlp",
+         "hid": 64, "depth": 2, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+        # 1: ~380K params (hid=128, depth=2) - 中小型
+        {"name": "MLP_h128_d2", "encoder": "mlp",
+         "hid": 128, "depth": 2, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+        # 2: ~858K params (hid=256, depth=3) - 中型
+        {"name": "MLP_h256_d3", "encoder": "mlp",
+         "hid": 256, "depth": 3, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+        # 3: ~1978K params (hid=512, depth=3) - 大型
+        {"name": "MLP_h512_d3", "encoder": "mlp",
+         "hid": 512, "depth": 3, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+    ]
+    
+    # --------------------------------------------------------------------------
+    # 6. MLP 2d_grid 配置 (MLP for 2d_grid scheme)
+    # 输入维度: 4 * max_gates = 4 * 40 = 160 (远小于 gate_seq 的 ~1320)
+    # 
+    # 参数量计算公式:
+    # - depth=2: params ≈ hid*(in_dim + hid + out_dim + 6) + out_dim
+    # - depth=3: params ≈ hid*(in_dim + 2*hid + out_dim + 9) + out_dim
+    # 
+    # 求解目标参数量对应的 hid 值（in_dim=160, out_dim=256）:
+    # - 186K (depth=2): hid=269 -> 186,135 params
+    # - 380K (depth=2): hid=440 -> 379,536 params
+    # - 858K (depth=3): hid=557 -> 857,479 params
+    # - 1978K (depth=3): hid=894 -> 1,978,678 params
+    # --------------------------------------------------------------------------
+    all_mlp_2d_cfgs = [
+        # 0: ~186K params - 小型
+        {"name": "MLP_2d_h269_d2", "encoder": "mlp",
+         "hid": 269, "depth": 2, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+        # 1: ~380K params - 中小型
+        {"name": "MLP_2d_h440_d2", "encoder": "mlp",
+         "hid": 440, "depth": 2, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+        # 2: ~858K params - 中型
+        {"name": "MLP_2d_h557_d3", "encoder": "mlp",
+         "hid": 557, "depth": 3, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+        # 3: ~1978K params - 大型
+        {"name": "MLP_2d_h894_d3", "encoder": "mlp",
+         "hid": 894, "depth": 3, "out_dim": 256,
+         "act": "silu", "use_ln": True, "dropout": 0.0,
+         **shared_cfg},
+    ]
+
     # --------------------------------------------------------------------------
     # 组合所有 schemes 的实验配置
     # --------------------------------------------------------------------------
@@ -2525,19 +2583,22 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Benchmark Training")
     parser.add_argument("--encoder", type=str, default="mlp",
-                        choices=["mlp", "rnn", "cnn_2d", "cnn_3d", "gin"],
-                        help="编码器类型: mlp, rnn, cnn_2d, cnn_3d, gin")
+                        choices=["mlp", "rnn", "cnn_2d", "cnn_3d", "gin", "mlp_2d"],
+                        help="编码器类型: mlp, rnn, cnn_2d, cnn_3d, gin, mlp_2d")
     parser.add_argument("--arch", type=int, default=None,
                         help="架构索引 0-3")
+    parser.add_argument("--sampled_json_path", type=str, default=None,
+                        help="自定义任务采样 JSON 文件路径（用于补全缺失任务）")
     args = parser.parse_args()
     
     # 根据 encoder 类型选择配置
     encoder_configs = {
         "mlp": (all_mlp_cfgs, "gate_seq", "logs_benchmark_MLP2"),
-        "rnn": (all_rnn_cfgs, "gate_seq", "logs_benchmark_RNN"),
-        "cnn_2d": (all_cnn_2d_cfgs, "2d_grid", "logs_benchmark_CNN_2d"),
-        "cnn_3d": (all_cnn_3d_cfgs, "3d_tensor", "logs_benchmark_CNN_3d"),
-        "gin": (all_gin_cfgs, "graph", "logs_benchmark_GIN"),
+        "rnn": (all_rnn_cfgs, "gate_seq", "Supplement_RNN"),
+        "cnn_2d": (all_cnn_2d_cfgs, "2d_grid", "Supplement_CNN_2d"),
+        "cnn_3d": (all_cnn_3d_cfgs, "3d_tensor", "Supplement_CNN_3d"),
+        "gin": (all_gin_cfgs, "graph", "Supplement_GIN"),
+        "mlp_2d": (all_mlp_2d_cfgs, "2d_grid", "Supplement_MLP_2d"),
     }
     
     all_cfgs, scheme, log_dir = encoder_configs[args.encoder]
@@ -2557,6 +2618,14 @@ if __name__ == "__main__":
     # 更新训练配置的日志目录
     train_cfg = {**mlp_train_cfg, "log_dir": log_dir}
     
+    # 确定任务采样文件路径
+    if args.sampled_json_path:
+        sampled_json = args.sampled_json_path
+        print(f"[补全模式] 使用自定义任务集: {sampled_json}")
+    else:
+        sampled_json = "task_suites/Final_sampled_bin10.json"
+        print(f"[正常模式] 使用默认任务集: {sampled_json}")
+    
     # 运行实验
     main_multi_schemes(
         experiments=experiments,
@@ -2565,5 +2634,5 @@ if __name__ == "__main__":
         seeds=[0, 1, 2, 3, 4],
         in_dir="task_suites",
         suite_name="Final",
-        sampled_json_path="task_suites/final_tasks.json",
+        sampled_json_path=sampled_json,
     )
