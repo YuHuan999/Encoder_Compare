@@ -142,7 +142,7 @@ def estimate_params(
     if enc_type == "mlp":
         return _estimate_mlp_params(A, max_gates, cfg)
     elif enc_type == "rnn":
-        return _estimate_rnn_params(A, cfg)
+        return _estimate_rnn_params(A, cfg, max_gates=max_gates)
     elif enc_type in ("cnn", "encoder_cnn"):
         return _estimate_cnn_params(cnn_input_channels, cfg)
     elif enc_type == "gin":
@@ -182,11 +182,36 @@ def _estimate_mlp_params(A: int, max_gates: int, cfg: dict) -> int:
     return total
 
 
-def _estimate_rnn_params(A: int, cfg: dict) -> int:
-    """估算 RNN 参数量"""
+def _estimate_rnn_params(A: int, cfg: dict, *, max_gates: int = 0) -> int:
+    """估算 RNN / mlp_flat 参数量"""
     vocab_size = A + 1  # 含 PAD
     
     embed_dim = int(cfg.get("embed_dim", 64))
+    
+    encoder_backend = str(cfg.get("encoder_backend", "lstm")).lower()
+    if encoder_backend == "mlp_flat":
+        mlp_hidden = list(cfg.get("mlp_flat_hidden_dims", [512, 512]))
+        pre_dim = cfg.get("pre_dim", None)
+        rnn_input_dim = int(pre_dim) if pre_dim is not None else embed_dim
+        out_dim = cfg.get("out_dim", None)
+        if out_dim is None:
+            hs = int(cfg.get("hidden_size", 100))
+            bidir = bool(cfg.get("bidirectional", False))
+            out_dim = hs * (2 if bidir else 1)
+        else:
+            out_dim = int(out_dim)
+        total = vocab_size * embed_dim
+        if pre_dim is not None:
+            total += embed_dim * int(pre_dim) + int(pre_dim)
+            total += 2 * int(pre_dim)
+        flat_dim = max_gates * rnn_input_dim
+        prev = flat_dim
+        for d in mlp_hidden:
+            total += prev * d + d
+            prev = d
+        total += prev * out_dim + out_dim
+        return total
+    
     pre_dim = cfg.get("pre_dim", None)
     rnn_type = str(cfg.get("rnn_type", "lstm")).lower()
     hidden_size = int(cfg.get("hidden_size", 100))

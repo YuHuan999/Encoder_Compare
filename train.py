@@ -2396,6 +2396,51 @@ if __name__ == "__main__":
     ]
     
     # --------------------------------------------------------------------------
+    # 1b. MLP_flat 消融配置 (gate_seq scheme, encoder_backend="mlp_flat")
+    # 消融实验：Embedding -> Flatten -> MLP，对比 LSTM 的序列建模能力
+    # embed_dim 与对应 RNN 保持一致（相同 Embedding），仅替换 LSTM -> MLP
+    # 参数量 = Embedding + MLP (与对应 RNN 匹配，偏差 <1%)
+    # --------------------------------------------------------------------------
+    all_mlp_flat_cfgs = [
+        # 0: ~185K params (对标 RNN_h184_e64 的 186K)
+        # Embedding: 33*64=2.1K, MLP: 4992*35+35+35*35+35+35*184+184=183K
+        {"name": "MLPflat_h35x2_e64", "encoder": "rnn",
+         "embed_dim": 64, "hidden_size": 184, "num_layers": 1,
+         "rnn_type": "lstm", "bidirectional": False, "pool": "last",
+         "out_dim": 184,
+         "post_ln": False, "post_act": "none", "post_dropout": 0.0,
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [35, 35],
+         **shared_cfg},
+        # 1: ~378K params (对标 RNN_h262_e96 的 380K)
+        # Embedding: 33*96=3.2K, MLP: 7488*48+48+48*48+48+48*262+262=375K
+        {"name": "MLPflat_h48x2_e96", "encoder": "rnn",
+         "embed_dim": 96, "hidden_size": 262, "num_layers": 1,
+         "rnn_type": "lstm", "bidirectional": False, "pool": "last",
+         "out_dim": 262,
+         "post_ln": False, "post_act": "none", "post_dropout": 0.0,
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [48, 48],
+         **shared_cfg},
+        # 2: ~853K params (对标 RNN_h401_e128 的 856K)
+        # Embedding: 33*128=4.2K, MLP: 9984*81+81+81*81+81+81*401+401=849K
+        {"name": "MLPflat_h81x2_e128", "encoder": "rnn",
+         "embed_dim": 128, "hidden_size": 401, "num_layers": 1,
+         "rnn_type": "lstm", "bidirectional": False, "pool": "last",
+         "out_dim": 401,
+         "post_ln": False, "post_act": "none", "post_dropout": 0.0,
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [81, 81],
+         **shared_cfg},
+        # 3: ~1.98M params (对标 RNN_h626_e160 的 1.98M)
+        # Embedding: 33*160=5.3K, MLP: 12480*149+149+149*149+149+149*626+626=1976K
+        {"name": "MLPflat_h149x2_e160", "encoder": "rnn",
+         "embed_dim": 160, "hidden_size": 626, "num_layers": 1,
+         "rnn_type": "lstm", "bidirectional": False, "pool": "last",
+         "out_dim": 626,
+         "post_ln": False, "post_act": "none", "post_dropout": 0.0,
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [149, 149],
+         **shared_cfg},
+    ]
+    
+    # --------------------------------------------------------------------------
     # 2. CNN 2d_grid 配置 (1D CNN for 2d_grid scheme)
     # 注意：use_proj=False，禁用内部 projection，由 SharedMLP 投影
     # 参数量 = first_conv + depth * backbone_conv (不含 projection)
@@ -2583,8 +2628,8 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Benchmark Training")
     parser.add_argument("--encoder", type=str, default="mlp",
-                        choices=["mlp", "rnn", "cnn_2d", "cnn_3d", "gin", "mlp_2d"],
-                        help="编码器类型: mlp, rnn, cnn_2d, cnn_3d, gin, mlp_2d")
+                        choices=["mlp", "rnn", "cnn_2d", "cnn_3d", "gin", "mlp_2d", "mlp_flat"],
+                        help="编码器类型: mlp, rnn, cnn_2d, cnn_3d, gin, mlp_2d, mlp_flat")
     parser.add_argument("--arch", type=int, default=None,
                         help="架构索引 0-3")
     parser.add_argument("--sampled_json_path", type=str, default=None,
@@ -2599,6 +2644,7 @@ if __name__ == "__main__":
         "cnn_3d": (all_cnn_3d_cfgs, "3d_tensor", "Supplement_CNN_3d"),
         "gin": (all_gin_cfgs, "graph", "Supplement_GIN"),
         "mlp_2d": (all_mlp_2d_cfgs, "2d_grid", "Supplement_MLP_2d"),
+        "mlp_flat": (all_mlp_flat_cfgs, "gate_seq", "logs_benchmark_MLPflat"),
     }
     
     all_cfgs, scheme, log_dir = encoder_configs[args.encoder]

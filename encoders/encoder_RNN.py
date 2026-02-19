@@ -57,6 +57,9 @@ class Encoder_RNN(nn.Module):
         post_ln: bool = False,
         post_act: str = "none",
         post_dropout: float = 0.0,
+        encoder_backend: str = "lstm",
+        mlp_flat_hidden_dims: list[int] | None = None,
+        mlp_flat_act: str = "silu",
     ):
         super().__init__()
         self.actions = actions
@@ -100,36 +103,55 @@ class Encoder_RNN(nn.Module):
         else:
             self.pre_coding = None
         
-        # RNN layer
-        RNN_CLS = nn.LSTM if rnn_type == "lstm" else nn.GRU
-        self.rnn = RNN_CLS(
-            input_size=rnn_input_dim,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
-            batch_first=True,
-            bidirectional=bidirectional,
-            dropout=rnn_dropout if num_layers > 1 else 0.0,
-        )
+        # Metadata (shared by lstm / mlp_flat backends)
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.bidirectional = bidirectional
         self.num_directions = 2 if bidirectional else 1
-        self.rnn_input_dim = rnn_input_dim  # 保存供 step() 使用
-        
-        # RNN 输出维度
+        self.rnn_input_dim = rnn_input_dim
         rnn_out_dim = hidden_size * self.num_directions
-        self.rnn_out_dim = rnn_out_dim  # 保存供 step() 使用
+        self.rnn_out_dim = rnn_out_dim
         
-        # 输出维度
         if out_dim is None:
             out_dim = rnn_out_dim
         self.out_dim = out_dim
         
-        # Projection layer (rnn_out_dim -> out_dim)
-        if out_dim != rnn_out_dim:
-            self.proj = nn.Linear(rnn_out_dim, out_dim)
-        else:
+        # Backend selection: "lstm" (default) or "mlp_flat" (ablation)
+        self.encoder_backend = (encoder_backend or "lstm").lower()
+        assert self.encoder_backend in ("lstm", "mlp_flat"), \
+            f"encoder_backend must be 'lstm' or 'mlp_flat', got {self.encoder_backend}"
+        self.supports_incremental = (self.encoder_backend != "mlp_flat")
+        
+        if self.encoder_backend == "mlp_flat":
+            # ---- MLP flatten ablation branch ----
+            self.rnn = None
             self.proj = None
+            flat_dim = self.max_gates * rnn_input_dim
+            _hidden_dims = list(mlp_flat_hidden_dims or [512, 512])
+            mlp_layers: list[nn.Module] = []
+            prev = flat_dim
+            for d in _hidden_dims:
+                mlp_layers.append(nn.Linear(prev, d))
+                mlp_layers.append(_make_activation(mlp_flat_act))
+                prev = d
+            mlp_layers.append(nn.Linear(prev, self.out_dim))
+            self.mlp_flat = nn.Sequential(*mlp_layers)
+        else:
+            # ---- Original LSTM/GRU backend (unchanged) ----
+            self.mlp_flat = None
+            RNN_CLS = nn.LSTM if rnn_type == "lstm" else nn.GRU
+            self.rnn = RNN_CLS(
+                input_size=rnn_input_dim,
+                hidden_size=hidden_size,
+                num_layers=num_layers,
+                batch_first=True,
+                bidirectional=bidirectional,
+                dropout=rnn_dropout if num_layers > 1 else 0.0,
+            )
+            if self.out_dim != rnn_out_dim:
+                self.proj = nn.Linear(rnn_out_dim, self.out_dim)
+            else:
+                self.proj = None
         
         # 可选的 post processing
         post_layers = []
@@ -188,6 +210,9 @@ class Encoder_RNN(nn.Module):
             post_ln=bool(cfg.get("post_ln", False)),
             post_act=str(cfg.get("post_act", "relu")),
             post_dropout=float(cfg.get("post_dropout", 0.0)),
+            encoder_backend=str(cfg.get("encoder_backend", "lstm")),
+            mlp_flat_hidden_dims=cfg.get("mlp_flat_hidden_dims", None),
+            mlp_flat_act=str(cfg.get("mlp_flat_act", "silu")),
         )
     
     def forward(self, gate_seq) -> torch.Tensor:
@@ -222,6 +247,13 @@ class Encoder_RNN(nn.Module):
         # 可选的 pre-coding layer
         if self.pre_coding is not None:
             emb = self.pre_coding(emb)  # [B, T, pre_dim]
+        
+        # MLP flatten ablation: early return
+        if self.encoder_backend == "mlp_flat":
+            out = self.mlp_flat(emb.reshape(B, -1))  # [B, T*D] -> [B, out_dim]
+            if self.post is not None:
+                out = self.post(out)
+            return out
         
         # Pack -> RNN -> Unpack
         packed = pack_padded_sequence(
@@ -333,7 +365,10 @@ class Encoder_RNN(nn.Module):
             hidden: 隐藏状态
                 - LSTM: (h_0, c_0)，每个 shape=[num_layers * num_directions, B, hidden_size]
                 - GRU: h_0，shape=[num_layers * num_directions, B, hidden_size]
+                - mlp_flat: None（无隐藏状态）
         """
+        if not self.supports_incremental:
+            return None
         if device is None:
             device = next(self.parameters()).device
         
@@ -364,7 +399,15 @@ class Encoder_RNN(nn.Module):
         Returns:
             feat: 特征向量 [B, out_dim]
             new_hidden: 更新后的隐藏状态（同 hidden 格式）
+        
+        Raises:
+            NotImplementedError: encoder_backend='mlp_flat' 不支持增量推理
         """
+        if not self.supports_incremental:
+            raise NotImplementedError(
+                f"step() is not supported for encoder_backend='{self.encoder_backend}'. "
+                f"Use forward() for full-sequence processing."
+            )
         device = next(self.parameters()).device
         
         # 1. 准备 token 输入
