@@ -697,6 +697,13 @@ def run_one_task(task, *, stage_name: str, scheme, net_cfg, algo_cfg, train_cfg,
     # 将 scheme 添加到 net_cfg，供 build_encoder 选择正确的 encoder 变体
     net_cfg_with_scheme = {**net_cfg, "scheme": scheme}
     
+    # 3d_tensor scheme: 自动注入 tensor_flat_dim 供 CNN mlp_flat 后端使用
+    if scheme == "3d_tensor" and "tensor_flat_dim" not in net_cfg_with_scheme:
+        _n_qubits = getattr(dummy, "n_qubits", None) or getattr(getattr(dummy, "unwrapped", dummy), "n_qubits", None)
+        _n_channels = getattr(dummy, "n_channels", None) or getattr(getattr(dummy, "unwrapped", dummy), "n_channels", None)
+        if _n_qubits is not None and _n_channels is not None:
+            net_cfg_with_scheme["tensor_flat_dim"] = max_gates * _n_qubits * _n_channels
+    
     # 构建 encoder
     encoder = build_encoder(actions=actions, max_gates=max_gates, net_cfg=net_cfg_with_scheme).to(device)
     
@@ -2514,6 +2521,48 @@ if __name__ == "__main__":
     ]
     
     # --------------------------------------------------------------------------
+    # 3b. CNN_3d MLP_flat 消融配置 (3d_tensor scheme, encoder_backend="mlp_flat")
+    # 消融实验：3D-Tensor → Flatten → MLP，对比 2D CNN 的空间建模能力
+    # 输入维度: tensor_flat_dim = C(7) * D(25) * N(4) = 700 (由 train.py 自动注入)
+    # 输出维度: hid (与对应 CNN 一致, use_proj=False)
+    # 参数量与对应 CNN_3d 匹配，偏差 <0.25%
+    # --------------------------------------------------------------------------
+    all_cnn3d_mlpflat_cfgs = [
+        # 0: ~187K params (对标 CNN_3d_h82_d3 的 187K)
+        # MLP: 700*192+192+192*192+192+192*82+82=187K
+        {"name": "CNN3d_MLPflat_w192x2_h82", "encoder": "cnn",
+         "hid": 82, "depth": 3, "kernel_size": 3,
+         "use_proj": False,  # out_dim = hid = 82
+         "act": "silu", "dropout": 0.0, "mode": "tensor",
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [192, 192],
+         **shared_cfg},
+        # 1: ~384K params (对标 CNN_3d_h118_d3 的 384K)
+        # MLP: 700*333+333+333*333+333+333*118+118=384K
+        {"name": "CNN3d_MLPflat_w333x2_h118", "encoder": "cnn",
+         "hid": 118, "depth": 3, "kernel_size": 3,
+         "use_proj": False,  # out_dim = hid = 118
+         "act": "silu", "dropout": 0.0, "mode": "tensor",
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [333, 333],
+         **shared_cfg},
+        # 2: ~864K params (对标 CNN_3d_h154_d4 的 864K)
+        # MLP: 700*595+595+595*595+595+595*154+154=864K
+        {"name": "CNN3d_MLPflat_w595x2_h154", "encoder": "cnn",
+         "hid": 154, "depth": 4, "kernel_size": 3,
+         "use_proj": False,  # out_dim = hid = 154
+         "act": "silu", "dropout": 0.0, "mode": "tensor",
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [595, 595],
+         **shared_cfg},
+        # 3: ~1.98M params (对标 CNN_3d_h209_d5 的 1.98M)
+        # MLP: 700*1023+1023+1023*1023+1023+1023*209+209=1979K
+        {"name": "CNN3d_MLPflat_w1023x2_h209", "encoder": "cnn",
+         "hid": 209, "depth": 5, "kernel_size": 3,
+         "use_proj": False,  # out_dim = hid = 209
+         "act": "silu", "dropout": 0.0, "mode": "tensor",
+         "encoder_backend": "mlp_flat", "mlp_flat_hidden_dims": [1023, 1023],
+         **shared_cfg},
+    ]
+    
+    # --------------------------------------------------------------------------
     # 4. GIN 配置 (graph scheme)
     # 注意：use_post_block=False，禁用 out_proj 和 post，由 SharedMLP 处理
     # 参数量 = in_proj (LazyLinear) + depth * GIN_layer (不含 out_proj/post)
@@ -2628,8 +2677,8 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Benchmark Training")
     parser.add_argument("--encoder", type=str, default="mlp",
-                        choices=["mlp", "rnn", "cnn_2d", "cnn_3d", "gin", "mlp_2d", "mlp_flat"],
-                        help="编码器类型: mlp, rnn, cnn_2d, cnn_3d, gin, mlp_2d, mlp_flat")
+                        choices=["mlp", "rnn", "cnn_2d", "cnn_3d", "gin", "mlp_2d", "mlp_flat", "cnn3d_mlpflat"],
+                        help="编码器类型: mlp, rnn, cnn_2d, cnn_3d, gin, mlp_2d, mlp_flat, cnn3d_mlpflat")
     parser.add_argument("--arch", type=int, default=None,
                         help="架构索引 0-3")
     parser.add_argument("--sampled_json_path", type=str, default=None,
@@ -2645,6 +2694,7 @@ if __name__ == "__main__":
         "gin": (all_gin_cfgs, "graph", "Supplement_GIN"),
         "mlp_2d": (all_mlp_2d_cfgs, "2d_grid", "Supplement_MLP_2d"),
         "mlp_flat": (all_mlp_flat_cfgs, "gate_seq", "logs_benchmark_MLPflat"),
+        "cnn3d_mlpflat": (all_cnn3d_mlpflat_cfgs, "3d_tensor", "Supplement_CNN3d_MLPflat"),
     }
     
     all_cfgs, scheme, log_dir = encoder_configs[args.encoder]

@@ -68,6 +68,10 @@ class Encoder_CNN(nn.Module):
         grid_encoding: str = "scalar",
         mode: str = "auto",
         use_proj: bool = True,
+        encoder_backend: str = "cnn",
+        mlp_flat_hidden_dims: list[int] | None = None,
+        mlp_flat_act: str = "silu",
+        tensor_flat_dim: int | None = None,
     ):
         super().__init__()
         
@@ -95,11 +99,43 @@ class Encoder_CNN(nn.Module):
         assert self.mode in ("auto", "grid", "tensor"), \
             f"mode must be 'auto', 'grid', or 'tensor', got {mode}"
         
-        # ========== Grid 分支 (1D Conv) ==========
-        self._build_grid_branch()
+        # Backend selection: "cnn" (default) or "mlp_flat" (ablation)
+        self.encoder_backend = (encoder_backend or "cnn").lower()
+        assert self.encoder_backend in ("cnn", "mlp_flat"), \
+            f"encoder_backend must be 'cnn' or 'mlp_flat', got {self.encoder_backend}"
         
-        # ========== Tensor 分支 (2D Conv) ==========
-        self._build_tensor_branch()
+        if self.encoder_backend == "mlp_flat":
+            assert self.mode == "tensor", \
+                f"mlp_flat backend only supports mode='tensor', got mode='{self.mode}'"
+            assert tensor_flat_dim is not None and tensor_flat_dim > 0, \
+                "tensor_flat_dim (= C * D * N) must be provided for mlp_flat backend"
+            
+            self.tensor_flat_dim = int(tensor_flat_dim)
+            _hidden_dims = list(mlp_flat_hidden_dims or [1024, 1024])
+            mlp_layers: list[nn.Module] = []
+            prev = self.tensor_flat_dim
+            for d in _hidden_dims:
+                mlp_layers.append(nn.Linear(prev, d))
+                mlp_layers.append(_make_activation(mlp_flat_act))
+                prev = d
+            mlp_layers.append(nn.Linear(prev, self.out_dim))
+            self.mlp_flat = nn.Sequential(*mlp_layers)
+            
+            self.grid_first = None
+            self.grid_backbone = None
+            self.grid_proj = None
+            self.tensor_first = None
+            self.tensor_backbone = None
+            self.tensor_proj = None
+        else:
+            self.mlp_flat = None
+            self.tensor_flat_dim = None
+            
+            # ========== Grid 分支 (1D Conv) ==========
+            self._build_grid_branch()
+            
+            # ========== Tensor 分支 (2D Conv) ==========
+            self._build_tensor_branch()
     
     def _build_grid_branch(self):
         """构建 grid 分支的 1D CNN"""
@@ -182,12 +218,16 @@ class Encoder_CNN(nn.Module):
         返回实际使用分支的可训练参数总数。
         
         根据 self.mode 决定计算哪个分支的参数：
+        - encoder_backend="mlp_flat": 只计算 mlp_flat 的参数
         - mode="grid": 只计算 grid 分支 (1D CNN)
         - mode="tensor": 只计算 tensor 分支 (2D CNN)
         - mode="auto": 计算两个分支的参数总和（不推荐，因为实际只使用一个）
         
         注意：由于使用了 LazyConv，需要先调用一次 forward 初始化模型。
         """
+        if self.encoder_backend == "mlp_flat":
+            return sum(p.numel() for p in self.mlp_flat.parameters() if p.requires_grad)
+        
         has_uninitialized = False
         
         def count_module_params(module):
@@ -253,6 +293,11 @@ class Encoder_CNN(nn.Module):
             "grid_encoding": "scalar",
             "mode": "auto",
             "use_proj": True,  # 是否使用投影层
+            # 消融实验可选字段：
+            # "encoder_backend": "mlp_flat",
+            # "mlp_flat_hidden_dims": [1024, 1024],
+            # "mlp_flat_act": "silu",
+            # "tensor_flat_dim": 1638,  # C * D * N
         }
         """
         cfg = dict(net_cfg or {})
@@ -266,6 +311,10 @@ class Encoder_CNN(nn.Module):
             grid_encoding=str(cfg.get("grid_encoding", "scalar")),
             mode=str(cfg.get("mode", "auto")),
             use_proj=bool(cfg.get("use_proj", True)),
+            encoder_backend=str(cfg.get("encoder_backend", "cnn")),
+            mlp_flat_hidden_dims=cfg.get("mlp_flat_hidden_dims", None),
+            mlp_flat_act=str(cfg.get("mlp_flat_act", "silu")),
+            tensor_flat_dim=cfg.get("tensor_flat_dim", None),
         )
     
     def _detect_input_type(self, x: torch.Tensor) -> str:
@@ -479,6 +528,17 @@ class Encoder_CNN(nn.Module):
         
         # permute 成 [B, C, D, N] 用于 Conv2d
         x_perm = x.permute(0, 3, 1, 2)  # [B, C, D, N]
+        
+        # ---- MLP flatten ablation: early return ----
+        if self.encoder_backend == "mlp_flat":
+            out = self.mlp_flat(x_perm.reshape(B, -1))  # [B, C*D*N] -> [B, out_dim]
+            if all_empty.any():
+                out = torch.where(
+                    all_empty.unsqueeze(-1),
+                    torch.zeros_like(out),
+                    out
+                )
+            return out
         
         # Conv2d forward
         out = self.tensor_first(x_perm)  # [B, hid, D, N]

@@ -273,9 +273,10 @@ def _estimate_rnn_params(A: int, cfg: dict, *, max_gates: int = 0) -> int:
 
 def _estimate_cnn_params(input_channels: int, cfg: dict) -> int:
     """
-    估算 CNN 参数量。
+    估算 CNN / CNN-mlp_flat 参数量。
     
-    根据 mode 决定估算哪个分支：
+    根据 encoder_backend 和 mode 决定估算方式：
+    - encoder_backend="mlp_flat": MLP flatten 消融（需要 tensor_flat_dim）
     - mode="grid": 1D CNN (Conv1d)，kernel_size 是 1D
     - mode="tensor": 2D CNN (Conv2d)，kernel_size 是 2D (kernel_size x kernel_size)
     
@@ -285,6 +286,26 @@ def _estimate_cnn_params(input_channels: int, cfg: dict) -> int:
             - tensor 模式 (mode="tensor"): 通常是 7 (gate_type channels)
         cfg: encoder 配置字典，包含 mode, hid, depth, kernel_size, out_dim, use_proj 等
     """
+    encoder_backend = str(cfg.get("encoder_backend", "cnn")).lower()
+    
+    if encoder_backend == "mlp_flat":
+        tensor_flat_dim = cfg.get("tensor_flat_dim", None)
+        if tensor_flat_dim is None:
+            raise ValueError("tensor_flat_dim required for mlp_flat param estimation")
+        tensor_flat_dim = int(tensor_flat_dim)
+        hid = int(cfg.get("hid", 64))
+        use_proj = bool(cfg.get("use_proj", True))
+        out_dim = int(cfg.get("out_dim", 256)) if use_proj else hid
+        mlp_hidden = list(cfg.get("mlp_flat_hidden_dims", [1024, 1024]))
+        
+        total = 0
+        prev = tensor_flat_dim
+        for d in mlp_hidden:
+            total += prev * d + d
+            prev = d
+        total += prev * out_dim + out_dim
+        return total
+    
     hid = int(cfg.get("hid", 64))
     depth = int(cfg.get("depth", 3))
     kernel_size = int(cfg.get("kernel_size", 3))
